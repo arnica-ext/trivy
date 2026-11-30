@@ -1,0 +1,52 @@
+version = 1
+
+[manifest]
+members = ["app", "lib"]
+
+[manifest.dependency-groups]
+dev = [{ name = "lint" }, { name = "shared" }]
+
+[[package]]
+name = "app"
+version = "1"
+source = { virtual = "packages/app" }
+dependencies = [{ name = "lib" }, { name = "shared" }]
+
+[package.dev-dependencies]
+test = [{ name = "test-runner" }]
+
+[[package]]
+name = "lib"
+version = "1"
+source = { editable = "packages/lib" }
+dependencies = [{ name = "shared" }]
+
+[package.optional-dependencies]
+extra = [{ name = "optional" }]
+
+[[package]]
+name = "shared"
+version = "1"
+dependencies = [{ name = "transitive" }]
+
+[[package]]
+name = "test-runner"
+version = "1"
+dependencies = [{ name = "lint" }]
+
+[[package]]
+name = "lint"
+version = "1"
+dependencies = [{ name = "dev-helper" }]
+
+[[package]]
+name = "optional"
+version = "1"
+
+[[package]]
+name = "transitive"
+version = "1"
+
+[[package]]
+name = "dev-helper"
+version = "1"

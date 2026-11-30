@@ -2,6 +2,7 @@ package uv
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,6 +52,71 @@ func TestParser_Parse(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantPkgs, gotPkgs)
 			assert.Equal(t, tt.wantDeps, gotDeps)
+		})
+	}
+}
+
+func TestParser_Workspaces(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/uv_workspace.lock")
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		name string
+		root string
+	}{
+		{name: "virtual workspace"},
+		{name: "workspace with a root project", root: `
+[[package]]
+name = "project"
+version = "1"
+source = { editable = "." }
+dependencies = [{ name = "root-dep" }]
+
+[[package]]
+name = "root-dep"
+version = "1"
+`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lock := string(fixture)
+			if tt.root != "" {
+				lock = strings.Replace(lock, `members = ["app", "lib"]`, `members = ["project", "app", "lib"]`, 1) + tt.root
+			}
+			pkgs, deps, err := NewParser().Parse(strings.NewReader(lock))
+			require.NoError(t, err)
+
+			wantRelationships := map[string]ftypes.Relationship{
+				"app": ftypes.RelationshipWorkspace, "lib": ftypes.RelationshipWorkspace,
+				"shared": ftypes.RelationshipDirect, "optional": ftypes.RelationshipDirect,
+				"test-runner": ftypes.RelationshipDirect, "lint": ftypes.RelationshipDirect,
+				"transitive": ftypes.RelationshipIndirect, "dev-helper": ftypes.RelationshipIndirect,
+			}
+			wantEdges := map[string][]string{
+				"app@1":         {"lib@1", "shared@1", "test-runner@1"},
+				"lib@1":         {"optional@1", "shared@1"},
+				"shared@1":      {"transitive@1"},
+				"test-runner@1": {"lint@1"},
+				"lint@1":        {"dev-helper@1"},
+			}
+			if tt.root != "" {
+				wantRelationships["project"] = ftypes.RelationshipRoot
+				wantRelationships["root-dep"] = ftypes.RelationshipDirect
+				wantEdges["project@1"] = []string{"app@1", "lib@1", "lint@1", "root-dep@1", "shared@1"}
+			}
+			gotRelationships := map[string]ftypes.Relationship{}
+			var dev []string
+			for _, pkg := range pkgs {
+				gotRelationships[pkg.Name] = pkg.Relationship
+				if pkg.Dev {
+					dev = append(dev, pkg.Name)
+				}
+			}
+			gotEdges := map[string][]string{}
+			for _, dep := range deps {
+				gotEdges[dep.ID] = dep.DependsOn
+			}
+			assert.Equal(t, wantRelationships, gotRelationships)
+			assert.ElementsMatch(t, []string{"test-runner", "lint", "dev-helper"}, dev)
+			assert.Equal(t, wantEdges, gotEdges)
 		})
 	}
 }
