@@ -14,19 +14,19 @@ import (
 )
 
 type Lock struct {
+	Manifest Manifest  `toml:"manifest"`
 	Packages []Package `toml:"package"`
+}
+
+type Manifest struct {
+	Members          []string                `toml:"members"`
+	DependencyGroups map[string]Dependencies `toml:"dependency-groups"`
 }
 
 func (l Lock) packages() map[string]Package {
 	return lo.SliceToMap(l.Packages, func(pkg Package) (string, Package) {
 		return pkg.Name, pkg
 	})
-}
-
-func prodDeps(root Package, packages map[string]Package) set.Set[string] {
-	visited := set.New[string]()
-	walkPackageDeps(root, packages, visited)
-	return visited
 }
 
 func walkPackageDeps(pkg Package, packages map[string]Package, visited set.Set[string]) {
@@ -43,21 +43,26 @@ func walkPackageDeps(pkg Package, packages map[string]Package, visited set.Set[s
 	}
 }
 
-func (l Lock) root() (Package, error) {
-	var pkgs []Package
+// Virtual workspaces have members but no package at ".".
+func (l Lock) workspaces() (set.Set[string], error) {
+	var hasRoot bool
+	declared := set.New(l.Manifest.Members...)
+	workspaces := set.New[string]()
 	for _, pkg := range l.Packages {
-		if pkg.isRoot() {
-			pkgs = append(pkgs, pkg)
+		switch {
+		case pkg.isRoot():
+			if hasRoot {
+				return nil, xerrors.New("uv lockfile must contain 1 root package")
+			}
+			hasRoot = true
+		case declared.Contains(pkg.Name):
+			workspaces.Append(pkg.Name)
 		}
 	}
-
-	// lock file must include root package
-	// cf. https://github.com/astral-sh/uv/blob/f80ddf10b63c3e7b421ca4658e63f97db1e0378c/crates/uv/src/commands/project/lock.rs#L933-L936
-	if len(pkgs) != 1 {
-		return Package{}, xerrors.New("uv lockfile must contain 1 root package")
+	if !hasRoot && workspaces.Size() == 0 {
+		return nil, xerrors.New("uv lockfile must contain 1 root package")
 	}
-
-	return pkgs[0], nil
+	return workspaces, nil
 }
 
 type Package struct {
@@ -73,7 +78,6 @@ func (p Package) directDeps() set.Set[string] {
 	deps := p.nonDevDeps()
 	for _, groupDeps := range p.DevDependencies {
 		deps.Append(groupDeps.toSet().Items()...)
-
 	}
 	return deps
 }
@@ -124,18 +128,24 @@ func (p *Parser) Parse(r xio.ReadSeekerAt) ([]ftypes.Package, []ftypes.Dependenc
 		return nil, nil, xerrors.Errorf("failed to decode uv lock file: %w", err)
 	}
 
-	rootPackage, err := lock.root()
+	workspaces, err := lock.workspaces()
 	if err != nil {
 		return nil, nil, err
 	}
 
 	packages := lock.packages()
-	directDeps := rootPackage.directDeps()
-
-	// Since each lockfile contains a root package with a list of direct dependencies,
-	// we can identify all production dependencies by traversing the dependency graph
-	// and collecting all the dependencies that are reachable from the root.
-	prodDeps := prodDeps(rootPackage, packages)
+	groupDeps := set.New[string]()
+	for _, group := range lock.Manifest.DependencyGroups {
+		groupDeps.Append(group.toSet().Items()...)
+	}
+	directDeps := groupDeps.Clone()
+	prodDeps := set.New[string]()
+	for _, pkg := range lock.Packages {
+		if pkg.isRoot() || workspaces.Contains(pkg.Name) {
+			directDeps.Append(pkg.directDeps().Items()...)
+			walkPackageDeps(pkg, packages, prodDeps)
+		}
+	}
 
 	var (
 		pkgs ftypes.Packages
@@ -147,6 +157,8 @@ func (p *Parser) Parse(r xio.ReadSeekerAt) ([]ftypes.Package, []ftypes.Dependenc
 		relationship := ftypes.RelationshipIndirect
 		if pkg.isRoot() {
 			relationship = ftypes.RelationshipRoot
+		} else if workspaces.Contains(pkg.Name) {
+			relationship = ftypes.RelationshipWorkspace
 		} else if directDeps.Contains(pkg.Name) {
 			relationship = ftypes.RelationshipDirect
 		}
@@ -161,7 +173,12 @@ func (p *Parser) Parse(r xio.ReadSeekerAt) ([]ftypes.Package, []ftypes.Dependenc
 
 		dependsOn := make([]string, 0, len(pkg.Dependencies))
 
-		for depName := range pkg.directDeps().Iter() {
+		depNames := pkg.directDeps()
+		if pkg.isRoot() {
+			depNames.Append(workspaces.Items()...)
+			depNames.Append(groupDeps.Items()...)
+		}
+		for depName := range depNames.Iter() {
 			depPkg, exists := packages[depName]
 			if !exists {
 				continue
