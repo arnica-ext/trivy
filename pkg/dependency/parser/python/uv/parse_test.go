@@ -120,3 +120,54 @@ version = "1"
 		})
 	}
 }
+
+func TestParser_VersionedEdges(t *testing.T) {
+	const lock = `
+[manifest]
+members = ["app"]
+[manifest.dependency-groups]
+test = [{ name = "split", specifier = "==3" }]
+
+[[package]]
+name = "app"
+version = "1"
+source = { virtual = "." }
+dependencies = [{ name = "parent" }]
+
+[[package]]
+name = "parent"
+version = "1"
+dependencies = [
+    { name = "split", version = "1", marker = "python_full_version < '3.10'" },
+    { name = "split", version = "2", marker = "python_full_version >= '3.10'" },
+]
+
+[[package]]
+name = "split"
+version = "1"
+
+[[package]]
+name = "split"
+version = "2"
+
+[[package]]
+name = "split"
+version = "3"
+`
+	pkgs, deps, err := NewParser().Parse(strings.NewReader(lock))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []ftypes.Dependency{
+		{ID: "parent@1", DependsOn: []string{"split@1", "split@2"}},
+		{ID: "app@1", DependsOn: []string{"parent@1", "split@3"}},
+	}, deps)
+	for _, pkg := range pkgs {
+		assert.Equal(t, pkg.ID == "split@3", pkg.Dev, pkg.ID)
+		if pkg.Name == "split" {
+			expected := ftypes.RelationshipIndirect
+			if pkg.Dev {
+				expected = ftypes.RelationshipDirect
+			}
+			assert.Equal(t, expected, pkg.Relationship, pkg.ID)
+		}
+	}
+}

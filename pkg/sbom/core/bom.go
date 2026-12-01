@@ -35,6 +35,7 @@ const (
 	// Package properties
 	PropertyPkgID           = "PkgID"
 	PropertyPkgType         = "PkgType"
+	PropertyPkgDev          = "PkgDev"
 	PropertySrcName         = "SrcName"
 	PropertySrcVersion      = "SrcVersion"
 	PropertySrcRelease      = "SrcRelease"

@@ -4,6 +4,7 @@ import (
 	"sort"
 
 	"github.com/BurntSushi/toml"
+	pep440 "github.com/aquasecurity/go-pep440-version"
 	"github.com/samber/lo"
 	"golang.org/x/xerrors"
 
@@ -23,23 +24,38 @@ type Manifest struct {
 	DependencyGroups map[string]Dependencies `toml:"dependency-groups"`
 }
 
-func (l Lock) packages() map[string]Package {
-	return lo.SliceToMap(l.Packages, func(pkg Package) (string, Package) {
-		return pkg.Name, pkg
+type packageIndex map[string][]Package
+
+// Lockfile edges carry a version when a package name has multiple resolutions.
+func (idx packageIndex) resolve(dep Dependency) []Package {
+	matches := idx[dep.Name]
+	if dep.Version != "" {
+		return lo.Filter(matches, func(p Package, _ int) bool { return p.Version == dep.Version })
+	}
+	if len(matches) <= 1 || dep.Specifier == "" {
+		return matches
+	}
+	// Virtual workspace groups store requirement specifiers rather than resolved edges.
+	constraint, err := pep440.NewSpecifiers(dep.Specifier)
+	if err != nil {
+		return nil
+	}
+	return lo.Filter(matches, func(p Package, _ int) bool {
+		v, err := pep440.Parse(p.Version)
+		return err == nil && constraint.Check(v)
 	})
 }
 
-func walkPackageDeps(pkg Package, packages map[string]Package, visited set.Set[string]) {
-	if visited.Contains(pkg.Name) {
+func walkPackageDeps(pkg Package, packages packageIndex, visited set.Set[string]) {
+	id := packageID(pkg.Name, pkg.Version)
+	if visited.Contains(id) {
 		return
 	}
-	visited.Append(pkg.Name)
-	for depName := range pkg.nonDevDeps().Iter() {
-		depPkg, exists := packages[depName]
-		if !exists {
-			continue
+	visited.Append(id)
+	for _, dep := range pkg.nonDevDeps() {
+		for _, child := range packages.resolve(dep) {
+			walkPackageDeps(child, packages, visited)
 		}
-		walkPackageDeps(depPkg, packages, visited)
 	}
 }
 
@@ -56,7 +72,7 @@ func (l Lock) workspaces() (set.Set[string], error) {
 			}
 			hasRoot = true
 		case declared.Contains(pkg.Name):
-			workspaces.Append(pkg.Name)
+			workspaces.Append(packageID(pkg.Name, pkg.Version))
 		}
 	}
 	if !hasRoot && workspaces.Size() == 0 {
@@ -74,32 +90,24 @@ type Package struct {
 	OptionalDependencies map[string]Dependencies `toml:"optional-dependencies"`
 }
 
-func (p Package) directDeps() set.Set[string] {
-	deps := p.nonDevDeps()
-	for _, groupDeps := range p.DevDependencies {
-		deps.Append(groupDeps.toSet().Items()...)
-	}
-	return deps
+func (p Package) directDeps() Dependencies {
+	return append(p.nonDevDeps(), lo.Flatten(lo.Values(p.DevDependencies))...)
 }
 
-func (p Package) nonDevDeps() set.Set[string] {
-	deps := p.Dependencies.toSet()
-	for _, groupDeps := range p.OptionalDependencies {
-		deps.Append(groupDeps.toSet().Items()...)
-	}
-	return deps
+func (p Package) nonDevDeps() Dependencies {
+	return append(lo.Flatten(lo.Values(p.OptionalDependencies)), p.Dependencies...)
 }
 
-type Dependencies []struct {
-	Name string `toml:"name"`
-}
+type Dependencies []Dependency
 
-func (d Dependencies) toSet() set.Set[string] {
-	deps := set.New[string]()
+func (d Dependencies) ids(packages packageIndex) set.Set[string] {
+	ids := set.New[string]()
 	for _, dep := range d {
-		deps.Append(dep.Name)
+		for _, pkg := range packages.resolve(dep) {
+			ids.Append(packageID(pkg.Name, pkg.Version))
+		}
 	}
-	return deps
+	return ids
 }
 
 // https://github.com/astral-sh/uv/blob/f7d647e81d7e1e3be189324b06024ed2057168e6/crates/uv-resolver/src/lock/mod.rs#L572-L579
@@ -113,7 +121,9 @@ type Source struct {
 }
 
 type Dependency struct {
-	Name string `toml:"name"`
+	Name      string `toml:"name"`
+	Version   string `toml:"version"`
+	Specifier string `toml:"specifier"`
 }
 
 type Parser struct{}
@@ -133,16 +143,16 @@ func (p *Parser) Parse(r xio.ReadSeekerAt) ([]ftypes.Package, []ftypes.Dependenc
 		return nil, nil, err
 	}
 
-	packages := lock.packages()
+	packages := packageIndex(lo.GroupBy(lock.Packages, func(pkg Package) string { return pkg.Name }))
 	groupDeps := set.New[string]()
 	for _, group := range lock.Manifest.DependencyGroups {
-		groupDeps.Append(group.toSet().Items()...)
+		groupDeps.Append(group.ids(packages).Items()...)
 	}
 	directDeps := groupDeps.Clone()
 	prodDeps := set.New[string]()
 	for _, pkg := range lock.Packages {
-		if pkg.isRoot() || workspaces.Contains(pkg.Name) {
-			directDeps.Append(pkg.directDeps().Items()...)
+		if pkg.isRoot() || workspaces.Contains(packageID(pkg.Name, pkg.Version)) {
+			directDeps.Append(pkg.directDeps().ids(packages).Items()...)
 			walkPackageDeps(pkg, packages, prodDeps)
 		}
 	}
@@ -157,9 +167,9 @@ func (p *Parser) Parse(r xio.ReadSeekerAt) ([]ftypes.Package, []ftypes.Dependenc
 		relationship := ftypes.RelationshipIndirect
 		if pkg.isRoot() {
 			relationship = ftypes.RelationshipRoot
-		} else if workspaces.Contains(pkg.Name) {
+		} else if workspaces.Contains(pkgID) {
 			relationship = ftypes.RelationshipWorkspace
-		} else if directDeps.Contains(pkg.Name) {
+		} else if directDeps.Contains(pkgID) {
 			relationship = ftypes.RelationshipDirect
 		}
 
@@ -168,23 +178,15 @@ func (p *Parser) Parse(r xio.ReadSeekerAt) ([]ftypes.Package, []ftypes.Dependenc
 			Name:         pkg.Name,
 			Version:      pkg.Version,
 			Relationship: relationship,
-			Dev:          !prodDeps.Contains(pkg.Name),
+			Dev:          !prodDeps.Contains(pkgID),
 		})
 
-		dependsOn := make([]string, 0, len(pkg.Dependencies))
-
-		depNames := pkg.directDeps()
+		depIDs := pkg.directDeps().ids(packages)
 		if pkg.isRoot() {
-			depNames.Append(workspaces.Items()...)
-			depNames.Append(groupDeps.Items()...)
+			depIDs.Append(workspaces.Items()...)
+			depIDs.Append(groupDeps.Items()...)
 		}
-		for depName := range depNames.Iter() {
-			depPkg, exists := packages[depName]
-			if !exists {
-				continue
-			}
-			dependsOn = append(dependsOn, packageID(depName, depPkg.Version))
-		}
+		dependsOn := depIDs.Items()
 
 		if len(dependsOn) > 0 {
 			sort.Strings(dependsOn)

@@ -362,6 +362,10 @@ func (*Encoder) component(result types.Result, pkg ftypes.Package) *core.Compone
 		},
 	}
 
+	if result.Type == ftypes.Uv && pkg.Dev {
+		properties = append(properties, core.Property{Name: core.PropertyPkgDev, Value: "true"})
+	}
+
 	var files []core.File
 	if pkg.FilePath != "" || pkg.Digest != "" {
 		files = append(files, core.File{
