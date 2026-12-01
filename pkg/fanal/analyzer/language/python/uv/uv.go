@@ -21,7 +21,7 @@ func init() {
 	analyzer.RegisterPostAnalyzer(analyzer.TypeUv, NewUvAnalyzer)
 }
 
-const version = 2
+const version = 3
 
 type uvAnalyzer struct {
 	logger     *log.Logger

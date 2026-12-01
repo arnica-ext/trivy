@@ -2126,3 +2126,30 @@ func TestMarshaler_MarshalReport(t *testing.T) {
 		})
 	}
 }
+
+func TestUvDevProperty(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		pkgType           ftypes.TargetType
+		dev, wantProperty bool
+	}{
+		{"uv development", ftypes.Uv, true, true},
+		{"uv runtime", ftypes.Uv, false, false},
+		{"other ecosystem", ftypes.Npm, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			marshaler := cyclonedx.NewMarshaler("test")
+			bom, err := marshaler.MarshalReport(t.Context(), types.Report{
+				ArtifactType: ftypes.TypeFilesystem, ArtifactName: "project",
+				Results: types.Results{{Target: "lockfile", Class: types.ClassLangPkg, Type: tt.pkgType,
+					Packages: ftypes.Packages{{ID: "tool@1", Name: "tool", Version: "1", Dev: tt.dev, Identifier: ftypes.PkgIdentifier{UID: "tool"}}},
+				}},
+			})
+			require.NoError(t, err)
+			component, ok := lo.Find(*bom.Components, func(c cdx.Component) bool { return c.Name == "tool" })
+			require.True(t, ok)
+			require.NotNil(t, component.Properties)
+			assert.Equal(t, tt.wantProperty, lo.Contains(*component.Properties, cdx.Property{Name: "aquasecurity:trivy:PkgDev", Value: "true"}))
+		})
+	}
+}
